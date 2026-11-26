@@ -1,7 +1,9 @@
 import random
+import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from mutagen.id3 import ID3, ID3NoHeaderError
@@ -148,7 +150,7 @@ def _search_candidates(query: str, n: int):
         "yt_dlp",
         f"ytsearch{n}:{query}",
         "--flat-playlist",
-        "--print", "%(duration)s\t%(id)s",
+        "--print", "%(duration)s\t%(id)s\t%(title)s",
         "--no-warnings",
         "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     ]
@@ -162,19 +164,37 @@ def _search_candidates(query: str, n: int):
         if "\t" not in line:
             continue
 
-        dur_str, vid = line.split("\t", 1)
+        fields = line.split("\t", 2)
+        if len(fields) < 2:
+            continue
+        dur_str, vid = fields[:2]
+        title = fields[2] if len(fields) > 2 else ""
         try:
             dur = float(dur_str)
         except ValueError:
             dur = None
 
         if vid:
-            candidates.append((dur, vid))
+            candidates.append((dur, vid, title))
 
     return candidates
 
 
-def _pick_best(candidates, target):
+_VERSION_PENALTIES = {
+    "karaoke": 100, "instrumental": 100, "tribute": 100,
+    "cover": 80, "8d": 80, "sped up": 80, "slowed": 80,
+    "nightcore": 100, "remix": 70, "live": 70, "acoustic": 60,
+    "among us": 100,# "lyrics": 12, "lyric video": 12,
+}
+
+
+def _normalized_text(value):
+    value = unicodedata.normalize("NFKD", value.casefold())
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+
+def _pick_best(candidates, target, artist="", title=""):
     """
     Elige el video_id cuya duración más se acerca a `target` (segundos).
 
@@ -186,23 +206,28 @@ def _pick_best(candidates, target):
         return None, None
 
     # Sin duración esperada no podemos verificar: primer resultado.
-    if target is None:
-        return candidates[0][1], None
+    wanted_title = _normalized_text(title)
+    wanted_artist = _normalized_text(artist)
+    wanted_words = set(wanted_title.split())
+    ranked = []
+    for index, candidate in enumerate(candidates):
+        dur, vid = candidate[:2]
+        candidate_title = candidate[2] if len(candidate) > 2 else ""
+        normalized = _normalized_text(candidate_title)
+        words = set(normalized.split())
+        title_overlap = len(wanted_words & words) / max(1, len(wanted_words))
+        artist_match = bool(wanted_artist and wanted_artist in normalized)
+        penalty = sum(value for phrase, value in _VERSION_PENALTIES.items()
+                      if phrase in normalized and phrase not in wanted_title)
+        diff = abs(dur - target) if dur is not None and target is not None else 0
+        # Duration is a useful signal; title/version identity dominates it.
+        score = (title_overlap * 100) + (25 if artist_match else 0) - penalty
+        score -= min(diff, 180) / 6
+        ranked.append((-score, diff, index, vid))
 
-    scored = [
-        (abs(dur - target), vid)
-        for dur, vid in candidates
-        if dur is not None
-    ]
-
-    # Ningún candidato trae duración: primer resultado.
-    if not scored:
-        return candidates[0][1], None
-
-    scored.sort()
-    diff, vid = scored[0]
-
-    return vid, diff
+    ranked.sort()
+    _score, diff, _index, vid = ranked[0]
+    return vid, diff if target is not None and any(c[0] is not None for c in candidates) else None
 
 
 # El buscador de YouTube devuelve CERO resultados para algunas queries
@@ -211,6 +236,10 @@ def _pick_best(candidates, target):
 # cambia nada—, la query en sí no da resultados. Añadir un término descriptivo
 # la rescata. Probamos varias formulaciones en orden y usamos la primera que
 # devuelva candidatos.
+"""
+Confirma tu edad
+Estos resultados pueden no ser apropiados para algunos usuarios.
+"""
 def _search_queries(artist: str, title: str):
     return [
         f"{artist} - {title} audio",
@@ -380,7 +409,7 @@ def install_album(data: dict, outdir_base="ipod", force=False,
                 query = q
                 break
 
-        video_id, diff = _pick_best(candidates, target)
+        video_id, diff = _pick_best(candidates, target, artist, title)
 
         if video_id:
             source = f"https://www.youtube.com/watch?v={video_id}"
