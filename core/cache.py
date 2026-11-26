@@ -11,7 +11,7 @@ CACHE_DIR = Path("cache")
 # versión o sin ella) se ignoran y se vuelven a pedir a MusicBrainz.
 #   v2: se añadió `duration_s` por pista (verificación por duración).
 #   v3: se añadió disco/pista (disc, disc_total, track_no, track_total).
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def _slug(text: str) -> str:

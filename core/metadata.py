@@ -352,5 +352,6 @@ def fetch_album(artist: str, album: str, release_id: str = None) -> Dict:
         "year": year,
         "genre": genre,
         "musicbrainz_release_id": mbid,
+        "musicbrainz_release_group_id": rg_id,
         "tracks": tracks,
     }
