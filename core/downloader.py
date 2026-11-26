@@ -57,6 +57,11 @@ DOWNLOAD_CLIENTS = [None, "tv", "ios", "mweb", "web_safari"]
 # Clientes a rotar en la BÚSQUEDA (más ligera; android suele bastar).
 SEARCH_CLIENTS = ["android", "web", "ios", "tv"]
 
+# yt-dlp may select tv_downgraded for authenticated YouTube sessions, which can
+# fail with "The page needs to be reloaded". Keep its defaults and add the
+# embedded client as a fallback for cookie-authenticated requests.
+AUTHENTICATED_CLIENTS = ["default,web_embedded"]
+
 # Enfriamiento antes de la segunda pasada sobre las pistas fallidas: si
 # fallaron por rate-limit, esperar da margen a que YouTube nos vuelva a servir.
 RETRY_PASS_COOLDOWN = 15
@@ -158,7 +163,7 @@ def _search_candidates(query: str, n: int, cookie_args=None):
     # Sin sesión, rota clientes/reintenta si YouTube bloquea la búsqueda.
     base.extend(cookie_args or [])
     # Con sesión, yt-dlp elige los clientes compatibles con autenticación.
-    clients = [None] if cookie_args else SEARCH_CLIENTS
+    clients = AUTHENTICATED_CLIENTS if cookie_args else SEARCH_CLIENTS
     _rc, out = _run_ytdlp(base, clients, describe="search")
 
     candidates = []
@@ -477,7 +482,7 @@ def install_album(data: dict, outdir_base="ipod", force=False,
         # Con sesión, deja que yt-dlp escoja clientes autenticados; sin ella,
         # mantiene la rotación de clientes y reintentos ante bloqueos.
         base_cmd.extend(cookie_args)
-        clients = [None] if cookie_args else DOWNLOAD_CLIENTS
+        clients = AUTHENTICATED_CLIENTS if cookie_args else DOWNLOAD_CLIENTS
         rc, out = _run_ytdlp(base_cmd, clients, describe="download")
 
         if rc != 0 or not mp3.exists():
