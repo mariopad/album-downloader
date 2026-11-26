@@ -116,8 +116,8 @@ Pink Floyd | The Wall
 | `artist album` | The album to download (omit when using `--from-file`). |
 | `--from-file PATH` | Batch mode: `Artist \| Album` (or tab-separated) per line. |
 | `--outdir DIR` | Base output folder (default: `ipod`). |
-| `--list-releases` | List every MusicBrainz edition (date, track count, format, ID) and exit. The first, marked `*`, is the default choice. |
-| `--release-id MBID` | Pin one exact edition by its MusicBrainz release ID — use it when the default pick is a reissue with bonus tracks instead of the original. Not valid with `--from-file`. |
+| `--list-releases` | List MusicBrainz editions (date, track count, format, ID) and exit. The first, marked `*`, is the default: it favors the earliest standard album edition. |
+| `--release-id MBID` | Pin one exact edition by its MusicBrainz release ID — use it when the default pick is not the edition you want. Not valid with `--from-file`. |
 | `--bitrate RATE` | Fixed audio bitrate, e.g. `192K` (default: best VBR, ~256 kbps). |
 | `--force` | Re-download tracks even if the MP3 already exists. |
 | `--no-lyrics` | Don't fetch/embed lyrics (on by default). |

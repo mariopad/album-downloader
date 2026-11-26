@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from typing import Dict, List
+import re
 import musicbrainzngs
 
 musicbrainzngs.set_useragent(
     "musicdl",
     "1.0",
     "https://github.com/yourname/musicdl",
+)
+
+
+_EDITION_MARKERS = (
+    "deluxe", "expanded", "anniversary", "bonus tracks", "bonus track",
+    "special edition", "collector's edition", "collector edition",
 )
 
 
@@ -36,8 +43,8 @@ def _release_score(release: dict, wanted_artist: str, wanted_album: str) -> int:
     # Album
     #
 
-    title = release.get("title", "").casefold()
-    wanted_title = wanted_album.casefold()
+    title = re.sub(r"[^\w]+", " ", release.get("title", "").casefold()).strip()
+    wanted_title = re.sub(r"[^\w]+", " ", wanted_album.casefold()).strip()
 
     if title == wanted_title:
         score += 500
@@ -80,20 +87,20 @@ def _release_score(release: dict, wanted_artist: str, wanted_album: str) -> int:
     #     score -= 300
 
     #
-    # Formato preferido
-    #
+    # Una edición explí­citamente deluxe/expandida pierde frente a la estándar.
+    if any(marker in title and marker not in wanted_title
+           for marker in _EDITION_MARKERS):
+        score -= 350
+
+    # Formato y paí­s no deciden por encima del orden cronológico;
+    # EE. UU. se usa solo como desempate más abajo.
 
     formats = {
         m.get("format")
         for m in media
     }
 
-    if "Digital Media" in formats:
-        score += 50
-    elif "CD" in formats:
-        score += 40
-    elif "Vinyl" in formats:
-        score += 20
+    # El formato no es una señal fiable de que el contenido sea el original.
 
     #
     # País
@@ -101,12 +108,7 @@ def _release_score(release: dict, wanted_artist: str, wanted_album: str) -> int:
 
     country = release.get("country")
 
-    if country == "XW":          # Worldwide
-        score += 60
-    elif country == "US":
-        score += 50
-    elif country == "GB":
-        score += 40
+    # El paí­s se desempata en _release_sort_key.
 
     #
     # Fecha
@@ -125,15 +127,36 @@ def _release_score(release: dict, wanted_artist: str, wanted_album: str) -> int:
     return score
 
 
+def _sort_releases(releases: List[dict], wanted_artist: str,
+                   wanted_album: str) -> List[dict]:
+    """Prioriza la ediciÃ³n estÃ¡ndar mÃ¡s antigua; EE. UU. rompe empates."""
+    counts = sorted(n for n in (_medium_track_count(r) for r in releases) if n)
+    typical_count = counts[len(counts) // 2] if counts else None
+
+    def key(release):
+        count = _medium_track_count(release)
+        group = release.get("release-group", {})
+        date = release.get("date") or group.get("first-release-date") or "9999"
+        # Invertimos la fecha alfabÃ©ticamente para que la mÃ¡s antigua gane
+        # con reverse=True; YYYY-MM-DD ordena cronolÃ³gicamente.
+        old_date_first = tuple(-ord(c) for c in date)
+        track_fit = -abs(count - typical_count) if count and typical_count else 0
+        us_tiebreak = 1 if release.get("country") == "US" else 0
+        return (
+            _release_score(release, wanted_artist, wanted_album),
+            old_date_first,
+            track_fit,
+            us_tiebreak,
+        )
+
+    return sorted(releases, key=key, reverse=True)
+
+
 def _choose_release(releases: List[dict], wanted_artist: str, wanted_album: str) -> dict:
     if not releases:
         raise RuntimeError("No releases reaturned by MusicBrainz.")
 
-    releases = sorted(
-        releases,
-        key=lambda r: (_release_score(r, wanted_artist, wanted_album), r.get("date", "")),
-        reverse=True,
-    )
+    releases = _sort_releases(releases, wanted_artist, wanted_album)
 
     return releases[0]
 
@@ -180,11 +203,7 @@ def list_releases(artist: str, album: str, limit: int = 25) -> List[Dict]:
 
     releases = search.get("release-list", [])
 
-    ordered = sorted(
-        releases,
-        key=lambda r: (_release_score(r, artist, album), r.get("date", "")),
-        reverse=True,
-    )
+    ordered = _sort_releases(releases, artist, album)
 
     out = []
     for r in ordered:
@@ -220,7 +239,7 @@ def fetch_album(artist: str, album: str, release_id: str = None) -> Dict:
         search = musicbrainzngs.search_releases(
             artist=artist,
             release=album,
-            limit=10,
+            limit=25,
         )
 
         releases = search.get("release-list", [])
