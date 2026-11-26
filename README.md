@@ -80,6 +80,9 @@ python musicdl.py install "Bad Bunny" "DeBÍ TiRAR MáS FOToS"
 # Preview the match without downloading anything
 python musicdl.py install "Daft Punk" "Discovery" --dry-run
 
+# Use your authenticated browser session for age-restricted videos
+python musicdl.py install "Nas" "Illmatic" --cookies-from-browser firefox
+
 # Choose the output folder
 python musicdl.py install "Radiohead" "In Rainbows" --outdir ~/Music
 
@@ -116,12 +119,17 @@ Pink Floyd | The Wall
 | `artist album` | The album to download (omit when using `--from-file`). |
 | `--from-file PATH` | Batch mode: `Artist \| Album` (or tab-separated) per line. |
 | `--outdir DIR` | Base output folder (default: `ipod`). |
+| `--cookies-from-browser BROWSER` | Use a browser's YouTube session for both search and download. |
+| `--cookies PATH` | Use a yt-dlp cookies file instead. Mutually exclusive with `--cookies-from-browser`. |
 | `--list-releases` | List MusicBrainz editions (date, track count, format, ID) and exit. The first, marked `*`, is the default: it favors the earliest standard album edition. |
 | `--release-id MBID` | Pin one exact edition by its MusicBrainz release ID — use it when the default pick is not the edition you want. Not valid with `--from-file`. |
 | `--bitrate RATE` | Fixed audio bitrate, e.g. `192K` (default: best VBR, ~256 kbps). |
 | `--force` | Re-download tracks even if the MP3 already exists. |
 | `--no-lyrics` | Don't fetch/embed lyrics (on by default). |
 | `--dry-run` | Show the MusicBrainz + YouTube match; download nothing. |
+
+Cookie options are passed directly to yt-dlp and are not saved in the album
+cache. Treat a cookies file like a password and keep it out of version control.
 
 ---
 

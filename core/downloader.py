@@ -139,10 +139,10 @@ def _run_ytdlp(base_cmd, clients, describe="", attempts_per_client=None):
     return last_rc, last_out
 
 
-def _search_candidates(query: str, n: int):
+def _search_candidates(query: str, n: int, cookie_args=None):
     """
     Pide los primeros `n` resultados de YouTube para `query` y devuelve
-    una lista de (duración_en_segundos | None, video_id), sin descargar.
+    una lista de (duración | None, video_id, título), sin descargar.
     """
     base = [
         sys.executable,
@@ -155,8 +155,11 @@ def _search_candidates(query: str, n: int):
         "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     ]
 
-    # Rota clientes/reintenta si YouTube devuelve 403/429 en la búsqueda.
-    _rc, out = _run_ytdlp(base, SEARCH_CLIENTS, describe="search")
+    # Sin sesión, rota clientes/reintenta si YouTube bloquea la búsqueda.
+    base.extend(cookie_args or [])
+    # Con sesión, yt-dlp elige los clientes compatibles con autenticación.
+    clients = [None] if cookie_args else SEARCH_CLIENTS
+    _rc, out = _run_ytdlp(base, clients, describe="search")
 
     candidates = []
     for line in out.splitlines():
@@ -277,7 +280,8 @@ def _safe_filename(name: str) -> str:
 
 
 def install_album(data: dict, outdir_base="ipod", force=False,
-                  dry_run=False, bitrate=None, lyrics=True):
+                  dry_run=False, bitrate=None, lyrics=True,
+                  cookies_from_browser=None, cookies_file=None):
     """
     Descarga y etiqueta un álbum. Devuelve un resumen:
         {"ok": [...], "skipped": [...], "failed": [...]}
@@ -287,6 +291,7 @@ def install_album(data: dict, outdir_base="ipod", force=False,
     - dry_run:     no descarga; solo muestra qué se buscaría/elegiría.
     - bitrate:     bitrate de audio (p.ej. "192K"). None = mejor VBR.
     - lyrics:      incrusta letra (USLT) desde LRCLIB y guarda .lrc.
+    - cookies_from_browser/cookies_file: autenticación opcional para yt-dlp.
     """
 
     artist = data["artist"]
@@ -295,6 +300,12 @@ def install_album(data: dict, outdir_base="ipod", force=False,
     year = str(data["year"])
     genre = data["genre"]
     tracks = data["tracks"]
+
+    cookie_args = []
+    if cookies_from_browser:
+        cookie_args = ["--cookies-from-browser", cookies_from_browser]
+    elif cookies_file:
+        cookie_args = ["--cookies", cookies_file]
 
     outdir = Path(outdir_base) / _safe_filename(album)
 
@@ -404,7 +415,7 @@ def install_album(data: dict, outdir_base="ipod", force=False,
         query = queries[0]
         candidates = []
         for q in queries:
-            candidates = _search_candidates(q, SEARCH_RESULTS)
+            candidates = _search_candidates(q, SEARCH_RESULTS, cookie_args)
             if candidates:
                 query = q
                 break
@@ -463,9 +474,11 @@ def install_album(data: dict, outdir_base="ipod", force=False,
         if force:
             base_cmd.append("--force-overwrites")
 
-        # Descarga robusta: reintenta con backoff y rota player_client ante
-        # 403/429/bot-check. Solo se rinde tras agotar todos los clientes.
-        rc, out = _run_ytdlp(base_cmd, DOWNLOAD_CLIENTS, describe="download")
+        # Con sesión, deja que yt-dlp escoja clientes autenticados; sin ella,
+        # mantiene la rotación de clientes y reintentos ante bloqueos.
+        base_cmd.extend(cookie_args)
+        clients = [None] if cookie_args else DOWNLOAD_CLIENTS
+        rc, out = _run_ytdlp(base_cmd, clients, describe="download")
 
         if rc != 0 or not mp3.exists():
             print("   FAILED DOWNLOAD")

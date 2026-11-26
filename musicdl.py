@@ -93,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="ipod",
         help="Carpeta base de salida (por defecto: ipod).",
     )
+    cookie_group = p.add_mutually_exclusive_group()
+    cookie_group.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER[+KEYRING][:PROFILE][::CONTAINER]",
+        help="Usa la sesión de YouTube del navegador mediante yt-dlp.",
+    )
+    cookie_group.add_argument(
+        "--cookies",
+        metavar="PATH",
+        help="Usa un archivo de cookies compatible con yt-dlp.",
+    )
     p.add_argument(
         "--release-id",
         metavar="MBID",
@@ -175,6 +186,8 @@ def main():
             dry_run=args.dry_run,
             bitrate=args.bitrate,
             lyrics=args.lyrics,
+            cookies_from_browser=args.cookies_from_browser,
+            cookies_file=args.cookies,
         )
         total_failed += len(summary["failed"])
 
