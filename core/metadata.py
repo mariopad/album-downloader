@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Dict, List
 import re
 import musicbrainzngs
+import unicodedata
+import re
 
 musicbrainzngs.set_useragent(
     "musicdl",
@@ -17,161 +19,292 @@ _EDITION_MARKERS = (
 )
 
 
-def _release_score(release: dict, wanted_artist: str, wanted_album: str) -> int:
+def _normalize_name(name: str) -> str:
+    """
+    Normaliza nombres de artistas y álbumes para comparaciones.
+
+    - Ignora mayúsculas y minúsculas.
+    - Elimina acentos.
+    - Normaliza diferencias de puntuación.
+    - Sustituye espacios repetidos por uno solo.
+    """
+    if not name:
+        return ""
+    
+    # Minus
+    name = name.casefold()
+
+    # Eliminar acentos
+    name = unicodedata.normalize("NFKD", name)
+    name = "".join(
+        char for char in name
+        if not unicodedata.combining(char)
+    )
+
+    # Sustituir puntuacion y simbolos por espacios
+    name = re.sub(r"[^\w\s]", " ", name)
+
+    # Normalizar espacios
+    name = re.sub(r"\s+", " ", name).strip()
+
+    return name
+
+
+
+def _release_score(
+    release: dict,
+    wanted_artist: str,
+    wanted_album: str,
+) -> int:
+    """
+    Evalúa cuánto se ajusta un release a la búsqueda.
+
+    Prioriza:
+    - Artista correcto.
+    - Título exacto.
+    - Álbum frente a single o EP.
+    - Publicación oficial.
+    - Edición estándar frente a reediciones especiales.
+    """
+
     score = 0
 
-    #
-    # Artista (lo más importante)
-    #
+    # Artista
+    artist_credit = release.get("artist-credit", [])
 
-    artist_credit = (
-        release.get("artist-credit", [{}])[0]
-        .get("artist", {})
-        .get("name", "")
-    ).casefold()
+    release_artists = _parse_artist_credit(artist_credit)
 
-    wanted = wanted_artist.casefold()
+    normalized_wanted_artist = _normalize_name(wanted_artist)
+    normalized_artists = [
+        _normalize_name(name) for name in release_artists
+    ]
 
-    if artist_credit == wanted:
+    if normalized_wanted_artist in normalized_artists:
         score += 1000
-    elif wanted in artist_credit:
+    elif any(
+        normalized_wanted_artist in artist
+        for artist in normalized_artists
+    ):
+        score += 300
+    else:
+        score -= 2000
+
+    # Título
+    title = _normalize_name(release.get("title", ""))
+    wanted_title = _normalize_name(wanted_album)
+
+    if title == wanted_title:
+        score += 1000
+    elif wanted_title and wanted_title in title:
         score += 300
     else:
         score -= 1000
 
-    #
-    # Album
-    #
+    # Tipo de publicación
+    release_group = release.get("release-group", {})
+    primary_type = release_group.get("primary-type")
 
-    title = re.sub(r"[^\w]+", " ", release.get("title", "").casefold()).strip()
-    wanted_title = re.sub(r"[^\w]+", " ", wanted_album.casefold()).strip()
-
-    if title == wanted_title:
+    if primary_type == "Album":
         score += 500
-    elif wanted_title in title:
-        score += 100
+    elif primary_type == "EP":
+        score -= 200
+    elif primary_type == "Single":
+        score -= 1000
 
-    #
-    # Tipo de release
-    #
-
-    primary = (
-        release.get("release-group", {})
-        .get("primary-type")
-    )
-
-    match primary:
-        case "Album":
-            score += 500
-        case "EP":
-            score += 200
-        case "Single":
-            score -= 1000
-
-    #
-    # Estado
-    #
-
-    if release.get("status") == "Official":
-        score += 300
-
-    #
-    # Número de discos
-    #
-
-    media = release.get("medium-list", [])
-
-    # if len(media) == 1:
-    #     score += 100
-    # else:
-    #     score -= 300
-
-    #
-    # Una edición explí­citamente deluxe/expandida pierde frente a la estándar.
-    if any(marker in title and marker not in wanted_title
-           for marker in _EDITION_MARKERS):
-        score -= 350
-
-    # Formato y paí­s no deciden por encima del orden cronológico;
-    # EE. UU. se usa solo como desempate más abajo.
-
-    formats = {
-        m.get("format")
-        for m in media
+    # Tipos secundarios
+    secondary_types = {
+        value.casefold()
+        for value in release_group.get("secondary-type-list", [])
+        if isinstance(value, str)
     }
 
-    # El formato no es una señal fiable de que el contenido sea el original.
+    if "compilation" in secondary_types:
+        score -= 150
 
-    #
-    # País
-    #
+    if "live" in secondary_types:
+        score -= 150
 
-    country = release.get("country")
+    # Estado
+    if release.get("status") == "Official":
+        score += 200
+    elif release.get("status") == "Bootleg":
+        score -= 1000
 
-    # El paí­s se desempata en _release_sort_key.
+    # Ediciones especiales
+    edition_markers = (
+        "deluxe",
+        "expanded",
+        "anniversary",
+        "bonus tracks",
+        "bonus track",
+        "special edition",
+        "collector's edition",
+        "collector edition",
+        "remastered",
+    )
 
-    #
-    # Fecha
-    # Prefiere la edición más antigua.
-    #
+    normalized_markers = {
+        _normalize_name(marker)
+        for marker in edition_markers
+    }
 
-    # date = release.get("date")
-
-    # if date:
-    #     try:
-    #         year = int(date[:4])
-    #         score += (2026 - year) * 10
-    #     except Exception:
-    #         pass
+    if any(
+        marker in title
+        for marker in normalized_markers
+        if marker not in wanted_title
+    ):
+        score -= 300
 
     return score
 
 
-def _sort_releases(releases: List[dict], wanted_artist: str,
-                   wanted_album: str) -> List[dict]:
-    """Prioriza la ediciÃ³n estÃ¡ndar mÃ¡s antigua; EE. UU. rompe empates."""
-    counts = sorted(n for n in (_medium_track_count(r) for r in releases) if n)
-    typical_count = counts[len(counts) // 2] if counts else None
+def _sort_releases(
+    releases: List[dict],
+    wanted_artist: str,
+    wanted_album: str,
+) -> List[dict]:
 
-    def key(release):
-        count = _medium_track_count(release)
-        group = release.get("release-group", {})
-        date = release.get("date") or group.get("first-release-date") or "9999"
-        # Invertimos la fecha alfabÃ©ticamente para que la mÃ¡s antigua gane
-        # con reverse=True; YYYY-MM-DD ordena cronolÃ³gicamente.
-        old_date_first = tuple(-ord(c) for c in date)
-        track_fit = -abs(count - typical_count) if count and typical_count else 0
-        us_tiebreak = 1 if release.get("country") == "US" else 0
-        return (
-            _release_score(release, wanted_artist, wanted_album),
-            old_date_first,
-            track_fit,
-            us_tiebreak,
+    def sort_key(release):
+        score = _release_score(
+            release,
+            wanted_artist,
+            wanted_album,
         )
 
-    return sorted(releases, key=key, reverse=True)
+        # Preferimos fechas antiguas cuando la puntuación es igual.
+        date = release.get("date") or ""
+        date_match = re.fullmatch(
+            r"(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?",
+            date,
+        )
+
+        if date_match:
+            year = int(date_match.group(1))
+            month = int(date_match.group(2) or 1)
+            day = int(date_match.group(3) or 1)
+            date_key = (year, month, day)
+        else:
+            date_key = (9999, 12, 31)
+
+        title = _normalize_name(release.get("title", ""))
+        wanted_title = _normalize_name(wanted_album)
+
+        edition_markers = (
+            "deluxe",
+            "expanded",
+            "anniversary",
+            "bonus tracks",
+            "bonus track",
+            "special edition",
+            "collector's edition",
+            "collector edition",
+        )
+
+        special_edition = any(
+            _normalize_name(marker) in title
+            and _normalize_name(marker) not in wanted_title
+            for marker in edition_markers
+        )
+
+        return (
+            -score,                  # Mayor puntuación primero
+            special_edition,         # Edición estándar primero
+            date_key,                # Fecha más antigua primero
+            release.get("id", ""),   # Desempate determinista
+        )
+
+    return sorted(releases, key=sort_key)
 
 
-def _choose_release(releases: List[dict], wanted_artist: str, wanted_album: str) -> dict:
+def _choose_release(
+    releases: List[dict],
+    wanted_artist: str,
+    wanted_album: str,
+) -> dict:
+
     if not releases:
-        raise RuntimeError("No releases reaturned by MusicBrainz.")
+        raise RuntimeError(
+            "MusicBrainz returned no releases for this album."
+        )
 
-    releases = _sort_releases(releases, wanted_artist, wanted_album)
+    normalized_artist = _normalize_name(wanted_artist)
+    normalized_album = _normalize_name(wanted_album)
 
-    return releases[0]
+    valid_releases = []
+
+    for release in releases:
+        # Comprobar el título del álbum.
+        release_title = _normalize_name(
+            release.get("title", "")
+        )
+
+        if release_title != normalized_album:
+            continue
+
+        # Comprobar el artista acreditado.
+        artist_credit = release.get("artist-credit", [])
+        release_artists = _parse_artist_credit(artist_credit)
+
+        normalized_artists = [
+            _normalize_name(artist)
+            for artist in release_artists
+        ]
+
+        if normalized_artist not in normalized_artists:
+            continue
+
+        # No seleccionar sencillos como si fueran álbumes.
+        release_group = release.get("release-group", {})
+        primary_type = release_group.get("primary-type")
+
+        if primary_type == "Single":
+            continue
+
+        valid_releases.append(release)
+
+    if not valid_releases:
+        raise RuntimeError(
+            f"No reliable MusicBrainz release found for "
+            f"'{wanted_artist} - {wanted_album}'. "
+            "Try specifying a release ID."
+        )
+
+    sorted_releases = _sort_releases(
+        valid_releases,
+        wanted_artist,
+        wanted_album,
+    )
+
+    return sorted_releases[0]
 
 
 def _parse_artist_credit(artist_credit) -> List[str]:
     """
-    Convierte MusicBrainz artist-credit en lista limpia de artistas.
+    Convierte MusicBrainz artist-credit en una lista limpia de artistas.
+
+    Soporta:
+    - Artistas individuales.
+    - Colaboraciones.
+    - Créditos compuestos.
+    - Elementos de texto entre artistas.
     """
+    if not isinstance(artist_credit, list):
+        return []
+
     artists = []
 
     for part in artist_credit:
-        if isinstance(part, dict) and "artist" in part:
-            name = part["artist"]["name"]
-            if name:
-                artists.append(name)
+        if not isinstance(part, dict):
+            continue
+
+        artist = part.get("artist", {})
+        if not isinstance(artist, dict):
+            continue
+
+        name = artist.get("name", "").strip()
+
+        if name and name not in artists:
+            artists.append(name)
 
     return artists
 
