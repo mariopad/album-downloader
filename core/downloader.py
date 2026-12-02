@@ -1,76 +1,48 @@
-import random
 import re
 import subprocess
 import sys
 import time
+import random
 import unicodedata
 from pathlib import Path
 
 from mutagen.id3 import ID3, ID3NoHeaderError
 
 from core.cover import get_cover
-from core.tagger import tag_mp3
 from core.lyrics import get_lyrics
+from core.tagger import tag_mp3
 
 
-def _has_lyrics(mp3: Path) -> bool:
-    """
-    ¿El mp3 ya tiene letra incrustada (un frame USLT con texto)? Se usa para
-    decidir si una pista ya descargada está realmente completa o le falta la
-    letra y conviene rellenarla sin volver a bajar el audio.
-    """
-    try:
-        tags = ID3(mp3)
-    except (ID3NoHeaderError, OSError, Exception):
-        return False
-
-    return any(f.text and f.text.strip() for f in tags.getall("USLT"))
-
-
-# Cuántos resultados de YouTube pedir para elegir el mejor por duración.
-SEARCH_RESULTS = 5
-
-# Si el mejor candidato se aleja más de esto (segundos) de la duración
-# esperada, avisamos: probablemente sea una versión en vivo, un remix,
-# un edit acelerado o directamente la canción equivocada.
-DURATION_TOLERANCE = 20
-
-# --- Robustez frente a 403/429 de YouTube ---
-#
-# YouTube devuelve 403 (Forbidden), 429 (Too Many Requests) o pide
-# "confirmar que no eres un bot" de forma intermitente. yt-dlp reintenta a
-# nivel HTTP con --retries, pero eso repite SIEMPRE el mismo player_client,
-# así que no sortea un bloqueo por cliente/firma. La estrategia robusta es:
+###########################################################################
+# Robustez frente a 403/429 de YouTube 
+###########################################################################
+# YouTube devuelve 403 (Forbidden), 429 (Too Many Requests) de forma
+# intermitente. yt-dlp reintenta nivel HTTP con --retries, pero eso repite
+# SIEMPRE el mismo player_client.
+# La estrategia robusta es:
 #   1) reintentar con backoff exponencial (para 429/ratelimit), y
 #   2) rotar el player_client de yt-dlp (para 403/bloqueos de firma/bot).
-# Un error no transitorio (vídeo privado, borrado, etc.) falla rápido sin
-# malgastar rotaciones.
+# Error no transitorio (vídeo privado, borrado, etc.) falla rápido.
 
-# Intentos por cada cliente antes de rotar al siguiente.
+
+SEARCH_RESULTS = 5
+
+# Intentos por cada cliente antes de rotar al siguiente
 MAX_ATTEMPTS_PER_CLIENT = 3
 
-# Clientes a rotar en la DESCARGA. None = sin override: yt-dlp elige el
-# cliente web (audio puro opus/m4a); ver nota en el comando de descarga.
-# tv/ios/mweb/web_safari suelen esquivar bloqueos que afectan al web.
+# Clientes a rotar en la DESCARGA
 DOWNLOAD_CLIENTS = [None, "tv", "ios", "mweb", "web_safari"]
 
-# Clientes a rotar en la BÚSQUEDA (más ligera; android suele bastar).
+# Clientes a rotar
 SEARCH_CLIENTS = ["android", "web", "ios", "tv"]
 
-# yt-dlp may select tv_downgraded for authenticated YouTube sessions, which can
-# fail with "The page needs to be reloaded". Keep its defaults and add the
-# embedded client as a fallback for cookie-authenticated requests.
-AUTHENTICATED_CLIENTS = ["default,web_embedded"]
-
-# Enfriamiento antes de la segunda pasada sobre las pistas fallidas: si
-# fallaron por rate-limit, esperar da margen a que YouTube nos vuelva a servir.
+# Enfriamiento antes de la segunda pasada sobre pistas fallidas
 RETRY_PASS_COOLDOWN = 15
 
-# Backoff máximo (segundos) entre reintentos del mismo cliente.
+# Backoff máximo (segundos) entre reintentos del mismo cliente
 MAX_BACKOFF = 30
 
-# Señales, en la salida de yt-dlp, de un error TRANSITORIO que merece
-# reintentar/rotar cliente (en minúsculas).
+# Señales de un error transitorio en la salida de yt-dlp
 _TRANSIENT_SIGNS = (
     "http error 403",
     "forbidden",
@@ -88,26 +60,85 @@ _TRANSIENT_SIGNS = (
     "unable to extract",
 )
 
+# Caracteres reservados en FAT32/Windows (el iPod usa FAT). Sin sanear,
+# un título con "/" partiría la ruta y crearía subcarpetas fantasma.
+_RESERVED = {
+    "/": "-",
+    "\\": "-",
+    ":": " -",
+    "*": "",
+    "?": "",
+    '"': "'",
+    "<": "(",
+    ">": ")",
+    "|": "-",
+}
+
+
+def _has_lyrics(mp3: Path) -> bool:
+    """
+    Comprueba si el mp3 tiene lyrics ya descargadas.
+
+    Args:
+        mp3: ruta del mp3
+
+    Returns:
+        True si existe al menos un frame ULT con atributo text no vacio.
+        False si no existe frame valido o si ocurre error al leer los metadatos.
+
+    Raises:
+        OSError: si ocurre error al abrir el archivo mp3.
+        ID3NoHeaderError: si el mp3 no tiene cabecera ID3.
+    """
+    try:
+        tags = ID3(mp3)
+    except (ID3NoHeaderError, OSError):
+        return False
+
+    return any(f.text and f.text.strip() for f in tags.getall("USLT"))
+
 
 def _is_transient(text: str) -> bool:
-    """¿La salida de yt-dlp indica un fallo transitorio (403/429/bot/red)?"""
+    """
+    Comprueba si el texto contiene alguna de las señales de error transitorio.
+
+    Args:
+        text: texto a comprobar
+    
+    Returns:
+        True si contiene alguna señal de error transitorio.
+        False en caso contrario.
+    """
     low = text.lower()
     return any(sign in low for sign in _TRANSIENT_SIGNS)
 
 
-def _run_ytdlp(base_cmd, clients, describe="", attempts_per_client=None):
-    """
-    Ejecuta yt-dlp rotando `clients` y reintentando con backoff exponencial.
+def _run_ytdlp(
+    base_cmd: list[str],
+    clients: list[str | None],
+    describe: str = "",
+    attempts_per_client: int | None = None,
+) -> tuple[int, str]:
+    """Ejecuta yt-dlp rotando `clients` y reintentando con backoff exponencial.
 
-    - base_cmd: comando yt-dlp SIN el `--extractor-args player_client=...`
-      (lo añade este helper por cada cliente).
-    - clients:  lista de player_client a probar en orden. None = sin override.
-    - describe: etiqueta corta para los mensajes ("search"/"download").
+    fail-fast si el error no es transitorio, e.g., video privado.
 
-    Para en el primer éxito (returncode 0). Ante un error NO transitorio no
-    insiste: devuelve enseguida. Devuelve (returncode, salida_combinada).
+    Args:
+        base_cmd: argumentos base de yt-dlp.
+        clients: lista ordenada de player_client a probar.
+            Un elemento None indica usar el cliente por defecto de yt-dlp.
+        describe: etiqueta corta para los logs de consola ("search"/"download").
+        attempts_per_client: número de intentos por cliente. Si es None, usa
+            MAX_ATTEMPTS_PER_CLIENT.
+
+    Returns:
+        Tupla (returncode, salida_combinada) de la ejecución de yt-dlp.
     """
-    attempts = attempts_per_client or MAX_ATTEMPTS_PER_CLIENT
+    attempts = (
+        MAX_ATTEMPTS_PER_CLIENT
+        if attempts_per_client is None
+        else attempts_per_client
+    )
     last_rc, last_out = 1, ""
     label = f" [{describe}]" if describe else ""
 
@@ -118,15 +149,15 @@ def _run_ytdlp(base_cmd, clients, describe="", attempts_per_client=None):
         tag = client or "default"
 
         for attempt in range(1, attempts + 1):
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = subprocess.run(cmd, check=False, capture_output=True, text=True)
             out = (result.stdout or "") + (result.stderr or "")
             last_rc, last_out = result.returncode, out
 
             if result.returncode == 0:
                 return 0, out
 
-            # Fallo no transitorio (privado, borrado, sin resultados...): no
-            # vale la pena rotar clientes ni reintentar, falla rápido.
+            # Fallo no transitorio (privado, borrado, sin resultados...)
+            # No vale la pena rotar clientes ni reintentar, falla rápido.
             if not _is_transient(out):
                 return result.returncode, out
 
@@ -144,10 +175,15 @@ def _run_ytdlp(base_cmd, clients, describe="", attempts_per_client=None):
     return last_rc, last_out
 
 
-def _search_candidates(query: str, n: int, cookie_args=None):
-    """
-    Pide los primeros `n` resultados de YouTube para `query` y devuelve
-    una lista de (duración | None, video_id, título), sin descargar.
+def _search_candidates(query: str, n: int) -> list[tuple[float | None, str, str]]:
+    """Busca metadatos de los primeros `n` vídeos en YouTube sin descargarlos.
+
+    Args:
+        query: términos de búsqueda.
+        n: número máximo de resultados a devolver.
+
+    Returns:
+        Lista de tuplas (duración | None, video_id, título) de los primeros.
     """
     base = [
         sys.executable,
@@ -160,10 +196,7 @@ def _search_candidates(query: str, n: int, cookie_args=None):
         "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     ]
 
-    # Sin sesión, rota clientes/reintenta si YouTube bloquea la búsqueda.
-    base.extend(cookie_args or [])
-    # Con sesión, yt-dlp elige los clientes compatibles con autenticación.
-    clients = AUTHENTICATED_CLIENTS if cookie_args else SEARCH_CLIENTS
+    clients = SEARCH_CLIENTS
     _rc, out = _run_ytdlp(base, clients, describe="search")
 
     candidates = []
@@ -173,8 +206,6 @@ def _search_candidates(query: str, n: int, cookie_args=None):
             continue
 
         fields = line.split("\t", 2)
-        if len(fields) < 2:
-            continue
         dur_str, vid = fields[:2]
         title = fields[2] if len(fields) > 2 else ""
         try:
@@ -183,99 +214,130 @@ def _search_candidates(query: str, n: int, cookie_args=None):
             dur = None
 
         if vid:
-            candidates.append((dur, vid, title))
+            candidates.append({
+                "duration": dur,
+                "id": vid,
+                "title": title,
+            })
 
     return candidates
 
 
-_VERSION_PENALTIES = {
-    "karaoke": 100, "instrumental": 100, "tribute": 100,
-    "cover": 80, "8d": 80, "sped up": 80, "slowed": 80,
-    "nightcore": 100, "remix": 70, "live": 70, "acoustic": 60,
-    "among us": 100,# "lyrics": 12, "lyric video": 12,
-}
+def _normalized_text(value: str) -> str:
+    """Normaliza cadenas de texto para comparación.
 
+    ac/dc -> ac dc
+    beyoncé -> beyonce
 
-def _normalized_text(value):
+    Args:
+        value: cadena a normalizar
+    
+    Returns:
+        cadena normalizada
+    """
     value = unicodedata.normalize("NFKD", value.casefold())
     value = "".join(c for c in value if not unicodedata.combining(c))
     return re.sub(r"[^a-z0-9]+", " ", value).strip()
 
 
-def _pick_best(candidates, target, artist="", title=""):
-    """
-    Elige el video_id cuya duración más se acerca a `target` (segundos).
+def _pick_best(
+        candidates: list,
+        target: float | None,
+        artist: str = "",
+        title: str = ""
+    ) -> tuple[dict | None, float | None]:
+    """Elige el candidato mas adecuado segun artista, titulo y popularidad.
 
-    Devuelve (video_id, diff) donde diff es la diferencia en segundos con
-    la duración esperada, o None si no se pudo comparar. Sin candidatos,
-    devuelve (None, None).
+    Args:
+        candidates: lista de diccionarios con metadatos de candidatos.
+        target: duración esperada en segundos, o None si no se conoce.
+        artist: nombre del artista.
+        title: título de la pista.
+
+    Returns:
+        Tupla (candidato, diferencia_duracion, None) donde:
+            candidato: diccionario del candidato elegido, o None si no hay ninguno válido.
+            diferencia_duracion: diferencia absoluta entre la duración del candidato y la duración esperada, o None si no se conoce la duración esperada o del candidato.
     """
-    if not candidates:
+
+    def normalize(value):
+        return set(_normalized_text(value).split())
+
+    aliases = {
+        "ye": ["kanye west", "kanye", "ye"],
+    }
+
+    artist_key = _normalized_text(artist)
+    artist_names = aliases.get(artist_key, [artist])
+
+    artist_variants = [normalize(name) for name in artist_names]
+    title_words = normalize(title)
+
+    valid = []
+
+    for candidate in candidates:
+        candidate_words = normalize(candidate.get("title", ""))
+
+        # Artista obligatorio
+        if not any(words.issubset(candidate_words) for words in artist_variants):
+            continue
+
+        # Título obligatorio
+        if not title_words.issubset(candidate_words):
+            continue
+
+        # # Duración obligatoria si conocemos la duración esperada
+        # duration = candidate.get("duration")
+        # if target and duration:
+        #     diff = abs(duration - target)
+        #     if diff > max(15, target * 0.05):
+        #         continue
+
+        valid.append(candidate)
+
+    if not valid:
         return None, None
 
-    # Sin duración esperada no podemos verificar: primer resultado.
-    wanted_title = _normalized_text(title)
-    wanted_artist = _normalized_text(artist)
-    wanted_words = set(wanted_title.split())
-    ranked = []
-    for index, candidate in enumerate(candidates):
-        dur, vid = candidate[:2]
-        candidate_title = candidate[2] if len(candidate) > 2 else ""
-        normalized = _normalized_text(candidate_title)
-        words = set(normalized.split())
-        title_overlap = len(wanted_words & words) / max(1, len(wanted_words))
-        artist_match = bool(wanted_artist and wanted_artist in normalized)
-        penalty = sum(value for phrase, value in _VERSION_PENALTIES.items()
-                      if phrase in normalized and phrase not in wanted_title)
-        diff = abs(dur - target) if dur is not None and target is not None else 0
-        # Duration is a useful signal; title/version identity dominates it.
-        score = (title_overlap * 100) + (25 if artist_match else 0) - penalty
-        score -= min(diff, 180) / 6
-        ranked.append((-score, diff, index, vid))
+    # YouTube ya ordena por relevancia; entre los válidos,
+    # priorizamos visualizaciones.
+    best = max(
+        valid,
+        key=lambda c: c.get("view_count") or 0
+    )
 
-    ranked.sort()
-    _score, diff, _index, vid = ranked[0]
-    return vid, diff if target is not None and any(c[0] is not None for c in candidates) else None
+    diff = (
+        abs(best["duration"] - target)
+        if best.get("duration") and target
+        else None
+    )
+
+    return best, diff
 
 
-# El buscador de YouTube devuelve CERO resultados para algunas queries
-# cortas (p.ej. un título de una sola palabra malsonante como "Puta"): no es
-# un 403/429 ni un problema de cliente —rotar player_client o reintentar no
-# cambia nada—, la query en sí no da resultados. Añadir un término descriptivo
-# la rescata. Probamos varias formulaciones en orden y usamos la primera que
-# devuelva candidatos.
-"""
-Confirma tu edad
-Estos resultados pueden no ser apropiados para algunos usuarios.
-"""
-def _search_queries(artist: str, title: str):
+def _search_queries(artist: str, title: str, album: str) -> list[str]:
+    """Genera lista de queries a partir de metadatos.
+
+    Args:
+        artist: nombre del artista.
+        title: título de la pista.
+        album: nombre del álbum.
+
+    Returns:
+        Lista de queries a usar en la búsqueda de YouTube.
+    """
     return [
-        f"{artist} - {title} audio",
-        f"{artist} {title} official audio",
-        f"{artist} {title} letra",
+        f"{artist} - {title} {album}",
     ]
 
 
-# Caracteres reservados en FAT32/Windows (el iPod usa FAT). Sin sanear,
-# un título con "/" partiría la ruta y crearía subcarpetas fantasma.
-_RESERVED = {
-    "/": "-",
-    "\\": "-",
-    ":": " -",
-    "*": "",
-    "?": "",
-    '"': "'",
-    "<": "(",
-    ">": ")",
-    "|": "-",
-}
-
-
 def _safe_filename(name: str) -> str:
-    """
-    Convierte un título en un nombre de archivo válido y seguro:
-    reemplaza caracteres reservados, quita caracteres de control y
-    recorta espacios/puntos finales (no permitidos en FAT/Windows).
+    """Convierte un nombre de archivo a una forma segura para FAT32/Windows.
+
+    Args:
+        name: nombre de archivo original
+    
+    Returns:
+        nombre de archivo seguro, sin caracteres reservados ni espacios finales.
     """
     name = "".join(_RESERVED.get(c, c) for c in name)
     name = "".join(c for c in name if ord(c) >= 32)
@@ -287,8 +349,7 @@ def _safe_filename(name: str) -> str:
 def install_album(data: dict, outdir_base="ipod", force=False,
                   dry_run=False, bitrate=None, lyrics=True,
                   cookies_from_browser=None, cookies_file=None):
-    """
-    Descarga y etiqueta un álbum. Devuelve un resumen:
+    """Descarga y etiqueta un álbum. Devuelve un resumen:
         {"ok": [...], "skipped": [...], "failed": [...]}
 
     - outdir_base: carpeta raíz de salida (se crea outdir_base/<álbum>).
@@ -416,24 +477,20 @@ def install_album(data: dict, outdir_base="ipod", force=False,
         # que MusicBrainz reporta para esta pista. Si una formulación no
         # devuelve nada (búsqueda de YouTube que ignora ciertos títulos
         # cortos), probamos la siguiente antes de rendirnos.
-        queries = _search_queries(artist, title)
+        queries = _search_queries(artist, title, album)
         query = queries[0]
         candidates = []
         for q in queries:
-            candidates = _search_candidates(q, SEARCH_RESULTS, cookie_args)
+            candidates = _search_candidates(q, SEARCH_RESULTS)
             if candidates:
                 query = q
                 break
 
-        video_id, diff = _pick_best(candidates, target, artist, title)
+        best, diff = _pick_best(candidates, target, artist, title)
 
-        if video_id:
+        if best:
+            video_id = best["id"]
             source = f"https://www.youtube.com/watch?v={video_id}"
-            if diff is not None and diff > DURATION_TOLERANCE:
-                print(
-                    f"   WARN: mejor resultado desviado {diff:.0f}s "
-                    f"(esperado {target}s) — posible versión incorrecta"
-                )
         else:
             print("   WARN: sin metadatos de búsqueda, usando primer resultado")
             source = f"ytsearch1:{query}"
@@ -479,10 +536,7 @@ def install_album(data: dict, outdir_base="ipod", force=False,
         if force:
             base_cmd.append("--force-overwrites")
 
-        # Con sesión, deja que yt-dlp escoja clientes autenticados; sin ella,
-        # mantiene la rotación de clientes y reintentos ante bloqueos.
-        base_cmd.extend(cookie_args)
-        clients = AUTHENTICATED_CLIENTS if cookie_args else DOWNLOAD_CLIENTS
+        clients = DOWNLOAD_CLIENTS
         rc, out = _run_ytdlp(base_cmd, clients, describe="download")
 
         if rc != 0 or not mp3.exists():
